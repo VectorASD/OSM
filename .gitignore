@@ -1,3 +1,15 @@
+# no OSM files
+
 *.osc.gz
 *.osc
 *.osm.pbf
+
+# no pickle container
+
+*.pkl
+
+# no Cython build files
+
+build/
+*.pyd
+*.c

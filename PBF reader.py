@@ -1,8 +1,87 @@
 from struct import unpack
 from pprint import pprint
 import numpy as np # pip install numpy
-import os # fstat
+import os # stat, fstat
 from time import time
+from pickle import Pickler, Unpickler
+# from pickle import _Pickler as Pickler, _Unpickler as Unpickler
+import signal
+
+
+
+from Cython.Build import cythonize # pip install cython
+from distutils.core import setup
+from importlib.util import find_spec
+import sys
+
+def load_pyx(module_name):
+    module_path = find_spec(module_name).origin
+    if module_path is not None:
+        if os.stat(f"{module_name}.pyx").st_mtime < os.stat(module_path).st_mtime:
+            return __import__(module_name)
+
+    orig = sys.argv
+    sys.argv = orig[0], "build_ext", "--inplace"
+    setup(ext_modules = cythonize(f"{module_name}.pyx", language_level = "3"))
+    sys.argv = orig
+
+    return __import__(module_name)
+
+test_code = load_pyx("test_code")
+print(test_code.test(5)) # 1 * 2 * 3 * 4 * 5 = 120
+exit()
+
+
+
+class DelayedKeyboardInterrupt:
+    def __enter__(self):
+        self.signal_received = False
+        self.old_handler = signal.signal(signal.SIGINT, self.handler)
+
+    def handler(self, sig, frame):
+        self.signal_received = (sig, frame)
+        # logging.debug('SIGINT received. Delaying KeyboardInterrupt.')
+
+    def __exit__(self, type, value, traceback):
+        signal.signal(signal.SIGINT, self.old_handler)
+        if self.signal_received:
+            self.old_handler(*self.signal_received)
+
+
+
+class Storage:
+    def __init__(self, path):
+        self.index = index = {}
+        memo = {}
+
+        try:
+            with open(path, "rb") as file:
+                unpickler = Unpickler(file)
+                size = os.fstat(file.fileno()).st_size
+                while file.tell() < size:
+                    key, jump_pos, geometry = unpickler.load()
+                    print(key)
+                    index[key] = jump_pos, geometry
+                memo = unpickler.memo
+                if type(memo) is not dict: memo = memo.copy()
+                memo = {id(v) : (k, v) for k, v in memo.items()}
+        except FileNotFoundError: pass
+
+        self.file = file = open(path, "ab")
+        self.pickler = pickler = Pickler(file)
+        if memo: pickler.memo = memo
+
+    def add(self, key, jump_pos, geometry):
+        self.index[key] = jump_pos, geometry
+        with DelayedKeyboardInterrupt():
+            self.pickler.dump((key, jump_pos, geometry))
+            self.file.flush()
+
+    def has(self, key):
+        try: return self.index[key][0]
+        except KeyError: pass
+
+storage = Storage("base.pkl")
 
 
 
@@ -850,12 +929,16 @@ class GetItemChecker:
         return self.dict[num]
     def __len__(self): return len(self.dict)
 
-def BlockHandler(block):
+def TrueGen():
+    while True: yield True # visible = True
+TrueGen = TrueGen()
+
+def BlockHandler(block, block_key, jump_pos, storage):
     stringtable, primitivegroup, granularity, lat_offset, lon_offset, date_granularity = block
     void_sids = set(i for i, s in enumerate(stringtable) if not s)
     stringtable = GetItemChecker(stringtable)
 
-    dense_blocks = []
+    nodes_arr = []
     ways_arr = []
     relations_arr = []
 
@@ -870,19 +953,27 @@ def BlockHandler(block):
             changesets = np.array(changesets, dtype=np.int64).cumsum()
             uids = np.array(uids, dtype=np.int32).cumsum()
             user_sids = np.array(user_sids, dtype=np.int32).cumsum()
-            visibles = np.array(visibles).astype(bool) if visibles else None
+            visibles = np.array(visibles).astype(bool).tolist() if visibles else TrueGen
             lats = (np.array(lats, dtype=np.int64).cumsum() * granularity + lat_offset) / 1e9
             lons = (np.array(lons, dtype=np.int64).cumsum() * granularity + lon_offset) / 1e9
             tags = TagsHandler(keys_vals, stringtable)
 
+            """
             if all(changesets == 0): changesets = None
             if all(uids == 0): uids = None
             if all(user_sids[0] in void_sids and user_sids == user_sids[0]):
                 stringtable[user_sids[0]] # for GetItemChecker
                 user_sids = None
-            else: user_sids = stringtable[user_sids] # is work it?
+            else:
+            """
+            no_user_sids = all(user_sids[0] in void_sids and user_sids == user_sids[0])
+            user_sids = (stringtable[sid] for sid in user_sids)
 
-            print(len(ids), len(versions), len(timestamps), len(changesets) if changesets else "x", len(uids) if uids else "x", len(user_sids) if user_sids else "x", visibles is None, len(lats), len(lons), len(tags), f"({len(keys_vals)})")
+            print(len(ids), len(versions), len(timestamps),
+                  len(changesets) if all(changesets == 0) else "x",
+                  len(uids) if all(uids == 0) else "x",
+                  len(user_sids) if not no_user_sids else "x",
+                  visibles == TrueGen, len(lats), len(lons), len(tags), f"({len(keys_vals)})")
             # print(len(set(ids)), len(set(versions)), len(set(timestamps)), len(set(changesets)), len(set(uids)), len(set(user_sids)), len(set(lats)), len(set(lons)))
             # print(changesets)
             # print(uids)
@@ -891,7 +982,10 @@ def BlockHandler(block):
             assert len(tags) == len(ids)
             # print(ids, min(ids), max(ids))
             # print(timestamps, min(timestamps), max(timestamps))
-            dense_blocks.append((ids, versions, timestamps, changesets, uids, user_sids, visibles, lats, lons, tags))
+
+            # dense_blocks.append((ids, versions, timestamps, changesets, uids, user_sids, visibles, lats, lons, tags))
+            nodes = (zip(ids.tolist(), versions.tolist(), timestamps.tolist(), changesets.tolist(), uids.tolist(), user_sids, visibles, lats.tolist(), lons.tolist(), tags))
+            nodes_arr.extend(nodes)
         if ways is not None:
             for way in ways:
                 id, keys, vals, (version, timestamp, changeset, uid, user_sid, visible), refs, lats, lons = way
@@ -918,6 +1012,10 @@ def BlockHandler(block):
                 relations_arr.append((id, keys, tags, timestamp, changeset, uid, user_sid, visible, roles_sids, memids, types))
             print("RELS:", len(relations))
 
+    geometry = nodes_arr, ways_arr, relations_arr
+    storage.add(block_key, jump_pos, geometry)
+    print(block_key)
+
     gettes = stringtable.gettes
     # print("GETTES:", len(gettes), len(stringtable), gettes)
     assert len(gettes) + 1 == len(stringtable)
@@ -925,7 +1023,7 @@ def BlockHandler(block):
 
 
 
-def OSM_PBF_reader(file):
+def OSM_PBF_reader(file, storage):
     # print(os.fstat(file.fileno())) # всё сходится, но воть: st_ctime=1755800358
     # print(os.stat(file.name))     # всё сходится, но воть: st_ctime=1755799586
     filesize = os.fstat(file.fileno()).st_size
@@ -944,6 +1042,8 @@ def OSM_PBF_reader(file):
     print("writingprogram:", writingprogram)
     print("source:", source)
     print("osmosis:", osmosis)
+    osmosis_time, osmosis_block, osmosis_href = osmosis
+    file_key = f"{osmosis_href.rsplit('/', 1)[-1]}_{osmosis_block}"
 
     N = 1
     started = time()
@@ -952,7 +1052,14 @@ def OSM_PBF_reader(file):
     # file.seek(559254842); N = 13402
 
     while True:
-        print(f"\n\t{file.tell()}/{filesize} b. ({file.tell() / filesize * 100:.5}%)     {N}     runtime: {time() - started:.5} s.     indexdata: {indexdata}")
+        print(f"\n\t{file.tell()}/{filesize} b. ({file.tell() / filesize * 100:.5}%)     {N}     runtime: {time() - started:.5} s.")
+
+        block_key = f"{file_key}_{N}"
+        jump_pos = storage.has(block_key)
+        if jump_pos is not None:
+            file.seek(jump_pos)
+            N += 1
+            continue
 
         buff = file.read(4)
         if not buff: break
@@ -964,10 +1071,13 @@ def OSM_PBF_reader(file):
         if N >= 0:#12630:
             blob = Blob(memoryview(file.read(datasize)))
             block = PrimitiveBlock(blob)
-            BlockHandler(block)
+            jump_pos = file.tell()
+            BlockHandler(block, block_key, jump_pos, storage)
         else:
             file.seek(datasize, 1)
         N += 1
 
+
+
 with open("siberian-fed-district-latest.osm.pbf", "rb") as file:
-    OSM_PBF_reader(file)
+    OSM_PBF_reader(file, storage)
