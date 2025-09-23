@@ -15,9 +15,9 @@ from importlib.util import find_spec
 import sys
 
 def load_pyx(module_name):
-    module_path = find_spec(module_name).origin
+    module_path = find_spec(module_name)
     if module_path is not None:
-        if os.stat(f"{module_name}.pyx").st_mtime < os.stat(module_path).st_mtime:
+        if os.stat(f"{module_name}.pyx").st_mtime < os.stat(module_path.origin).st_mtime:
             return __import__(module_name)
 
     orig = sys.argv
@@ -27,9 +27,16 @@ def load_pyx(module_name):
 
     return __import__(module_name)
 
-test_code = load_pyx("test_code")
-print(test_code.test(5)) # 1 * 2 * 3 * 4 * 5 = 120
-exit()
+# test_code = load_pyx("test_code") # print(test_code.test(5)) # 1 * 2 * 3 * 4 * 5 = 120
+accelerators = load_pyx("code_accelerator")
+print(accelerators)
+pprint(dir(accelerators))
+mem = memoryview(b"\x80\x12")
+print(accelerators._DecodeVarint(mem, 0))
+
+_DecodeVarint = accelerators._DecodeVarint
+_DecodeVarint32 = accelerators._DecodeVarint32
+#exit()
 
 
 
@@ -124,6 +131,7 @@ def ReadTag(buffer, pos):
     tag_bytes = buffer[start:pos] # .tobytes() смысла нет
     return tag_bytes, pos
 
+"""
 def _VarintDecoder(mask, result_type):
     def DecodeVarint(buffer, pos): # вырезан вариант с (pos is None)
         result = shift = 0
@@ -143,6 +151,7 @@ def _VarintDecoder(mask, result_type):
 
 _DecodeVarint = _VarintDecoder((1 << 64) - 1, int)
 _DecodeVarint32 = _VarintDecoder((1 << 32) - 1, int)
+"""
 
 signbit_64 = 1 << (64 - 1)
 signbit_32 = 1 << (32 - 1)
